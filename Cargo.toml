@@ -3,7 +3,7 @@ name = "xmip-core-transport-m-bus"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-m-bus"
+repository = "https://github.com/xmip-io/xmip-core-transport-m-bus"
 description = "M-Bus transport: EN 13757 wired metering over a serial line — short and long frames, SND_UD and REQ_UD2 answered by RSP_UD, a Stream as variable data records across as many telegrams as it takes; meters on the SDK's simulated multi-drop bus stand in for the line. A xmip-core-transport technology."
 publish.workspace = true
 
