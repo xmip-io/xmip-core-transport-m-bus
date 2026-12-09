@@ -55,8 +55,6 @@ use std::time::Duration;
 #[cfg(feature = "default")]
 use context::property::M_BUS_PRIMARY_ADDRESS;
 #[cfg(feature = "default")]
-use declaration::BAUD;
-#[cfg(feature = "default")]
 use net::Target;
 #[cfg(feature = "default")]
 use serial::{Framing, SerialTransport};
@@ -98,6 +96,19 @@ pub struct MBusTransport {
     /// The frame count bit of each meter the line reaches: the port's, on a
     /// port the node's Locations share (`frame_count.rs`).
     counts: Arc<FrameCounts>,
+}
+
+/// The master by its line's name, the meter it talks to and its wait; the
+/// line, which has no `Debug` of its own, and the frame count bits left out.
+#[cfg(feature = "default")]
+impl std::fmt::Debug for MBusTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MBusTransport")
+            .field("line", &self.line.name())
+            .field("address", &self.address)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(feature = "default")]
@@ -146,7 +157,7 @@ impl MBusTransport {
         let mut bit = meter.locked();
         let control = if *bit { base | FCB } else { base };
         let answer = self.exchange(&frame(control))?;
-        *bit = !*bit;
+        bit.toggle();
         Ok(answer)
     }
 
@@ -244,9 +255,10 @@ impl Configured for MBusTransport {
     }
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
-        // The declaration holds both integers within their ranges.
-        let baud = u32::try_from(settings.integer("baud")).unwrap_or(BAUD);
-        let meter = u8::try_from(settings.integer("meter")).unwrap_or(0);
+        let baud = u32::try_from(settings.integer("baud"))
+            .map_err(|_| protocol_error("the baud rate is out of range"))?;
+        let meter = u8::try_from(settings.integer("meter"))
+            .map_err(|_| protocol_error("the meter's primary address is over 255"))?;
         // Each read of the port waits what the master hands it: the
         // Location's timeout, which `open` hands the master after this.
         let port = SerialTransport::new(address, baud).framed(Framing::Measured(Frame::measure));
@@ -256,13 +268,8 @@ impl Configured for MBusTransport {
 
 #[cfg(feature = "default")]
 fn acknowledged(answer: &Frame) -> Result<()> {
-    if *answer == Frame::Ack {
-        Ok(())
-    } else {
-        Err(protocol_error(format!(
-            "{answer:?} where an acknowledgement was due"
-        )))
-    }
+    (*answer == Frame::Ack)
+        .ok_or_else(|| protocol_error(format!("{answer:?} where an acknowledgement was due")))
 }
 
 #[cfg(feature = "default")]

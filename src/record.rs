@@ -61,7 +61,10 @@ pub fn pack(payload: &[u8], room: usize) -> Result<Vec<Vec<u8>>> {
         }
         body.push(VARIABLE_LENGTH);
         body.push(MANUFACTURER_SPECIFIC);
-        body.push(u8::try_from(chunk.len()).unwrap_or(u8::MAX));
+        body.push(
+            u8::try_from(chunk.len())
+                .map_err(|_| protocol_error("a record longer than its length byte"))?,
+        );
         body.extend_from_slice(chunk);
     }
     bodies.push(body);

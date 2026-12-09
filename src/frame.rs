@@ -87,7 +87,8 @@ impl Frame {
                         data.len()
                     )));
                 }
-                let length = u8::try_from(3 + data.len()).unwrap_or(u8::MAX);
+                let length = u8::try_from(3 + data.len())
+                    .map_err(|_| protocol_error("a long frame longer than its length byte"))?;
                 let mut out = vec![LONG, length, length, LONG, *control, *address, *ci];
                 out.extend_from_slice(data);
                 out.push(checksum(&out[4..]));

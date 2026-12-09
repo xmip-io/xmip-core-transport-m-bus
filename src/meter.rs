@@ -44,9 +44,10 @@ impl Identity {
     fn ident_bcd(&self) -> [u8; 4] {
         let mut digits = self.ident % 100_000_000;
         let mut out = [0u8; 4];
+        // Under ten, so the low byte holds it whole.
+        let digit = |of: u32| (of % 10).to_le_bytes()[0];
         for byte in &mut out {
-            let low = u8::try_from(digits % 10).unwrap_or(0);
-            let high = u8::try_from((digits / 10) % 10).unwrap_or(0);
+            let (low, high) = (digit(digits), digit(digits / 10));
             *byte = (high << 4) | low;
             digits /= 100;
         }
@@ -104,6 +105,7 @@ impl Identity {
 }
 
 /// A meter: an identity, a primary address, and the Stream it holds.
+#[derive(Debug)]
 pub struct Meter {
     identity: Identity,
     primary: u8,

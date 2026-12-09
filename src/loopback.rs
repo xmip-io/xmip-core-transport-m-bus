@@ -30,6 +30,7 @@ use crate::{ANSWER_ROOM, MBusTransport};
 const METER: u8 = 1;
 
 /// A meter as a device on the bus.
+#[derive(Debug)]
 pub struct OnTheBus(pub Arc<Meter>);
 
 impl OnTheBus {
