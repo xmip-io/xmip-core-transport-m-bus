@@ -222,18 +222,19 @@ impl MBusTransport {
                 control,
                 address: self.address,
             };
-            let (chunk, more) = match self.counted(self.address, REQ_UD2, request)? {
+            let more = match self.counted(self.address, REQ_UD2, request)? {
                 Frame::Long {
                     control,
                     ci: CI_VARIABLE_LONG,
                     data,
                     ..
-                } if control & 0x0f == RSP_UD => record::unpack(data.get(12..).unwrap_or(&[]))?,
+                } if control & 0x0f == RSP_UD => {
+                    record::unpack(data.get(12..).unwrap_or(&[]), &mut bytes)?
+                }
                 other => {
                     return Err(protocol_error(format!("{other:?} is not the meter's data")));
                 }
             };
-            bytes.extend_from_slice(&chunk);
             if !more {
                 return Ok(Taken::new(self.origin(self.address), bytes)
                     .observing(M_BUS_PRIMARY_ADDRESS, self.address.to_string()));

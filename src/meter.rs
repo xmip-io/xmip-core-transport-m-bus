@@ -174,11 +174,9 @@ impl Meter {
     /// # Errors
     /// Records that are no Stream.
     pub fn take(&self, body: &[u8]) -> Result<bool> {
-        let (bytes, more) = record::unpack(body)?;
         let complete = {
             let mut arriving = self.arriving.locked();
-            arriving.extend_from_slice(&bytes);
-            if more {
+            if record::unpack(body, &mut arriving)? {
                 return Ok(false);
             }
             std::mem::take(&mut *arriving)
@@ -257,13 +255,7 @@ mod tests {
         assert!(meter.take(&bodies[bodies.len() - 1]).expect("take"));
         assert_eq!(meter.held(), payload);
         let mut back = Vec::new();
-        loop {
-            let (bytes, more) = record::unpack(&meter.give(240).expect("give")).expect("unpack");
-            back.extend_from_slice(&bytes);
-            if !more {
-                break;
-            }
-        }
+        while record::unpack(&meter.give(240).expect("give"), &mut back).expect("unpack") {}
         assert_eq!(back, payload);
         assert_eq!(meter.next_access(), 1);
         assert_eq!(meter.next_access(), 2);

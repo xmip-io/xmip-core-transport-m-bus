@@ -51,8 +51,8 @@ impl OnTheBus {
                 if meter.answers_to(*address) && control & 0x0f == REQ_UD2 & 0x0f =>
             {
                 let access = meter.next_access();
-                let mut data = meter.identity().long_header(access).to_vec();
-                data.extend(meter.give(ANSWER_ROOM)?);
+                let header = meter.identity().long_header(access);
+                let data = [&header[..], &meter.give(ANSWER_ROOM)?].concat();
                 Some(Frame::Long {
                     control: RSP_UD,
                     address: meter.primary(),
