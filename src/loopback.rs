@@ -131,6 +131,7 @@ impl Loopback for MBusTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::time::Duration;
     use transport::line::Line;
     use transport::payload::edge_payloads;
@@ -157,11 +158,8 @@ mod tests {
             assert_eq!(arrived.bytes, bytes, "{name}");
             assert_eq!(arrived.origin_uri, "mbus://loopback/1", "{name}");
         }
-        assert!(
-            loopback.ceiling().is_none(),
-            "as many telegrams as it takes"
-        );
-        assert!(loopback.refuses(b"\x16\xe5").is_none());
+        assert_matches!(loopback.ceiling(), None, "as many telegrams as it takes");
+        assert_matches!(loopback.refuses(b"\x16\xe5"), None);
     }
 
     #[test]
@@ -230,6 +228,6 @@ mod tests {
         assert_eq!(three.held(), b"to all");
         assert_eq!(five.held(), b"to all");
         bus.break_the_line();
-        assert!(master.initialize(3).is_err(), "a break condition");
+        assert_matches!(master.initialize(3), Err(_), "a break condition");
     }
 }

@@ -34,8 +34,9 @@ impl Identity {
     /// sixty-four, in five bits.
     #[must_use]
     fn manufacturer_code(&self) -> u16 {
+        // Three letters of five bits each fill fifteen of the sixteen.
         self.manufacturer.iter().fold(0u16, |code, letter| {
-            code * 32 + u16::from(letter.saturating_sub(64) & 0x1f)
+            (code << 5) | u16::from(letter.saturating_sub(64) & 0x1f)
         })
     }
 
@@ -174,12 +175,15 @@ impl Meter {
     /// Records that are no Stream.
     pub fn take(&self, body: &[u8]) -> Result<bool> {
         let (bytes, more) = record::unpack(body)?;
-        let mut arriving = self.arriving.locked();
-        arriving.extend_from_slice(&bytes);
-        if more {
-            return Ok(false);
-        }
-        *self.held.locked() = std::mem::take(&mut arriving);
+        let complete = {
+            let mut arriving = self.arriving.locked();
+            arriving.extend_from_slice(&bytes);
+            if more {
+                return Ok(false);
+            }
+            std::mem::take(&mut *arriving)
+        };
+        *self.held.locked() = complete;
         Ok(true)
     }
 
@@ -209,6 +213,7 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn identity() -> Identity {
         Identity {
@@ -274,7 +279,7 @@ mod tests {
         meter.reset();
         assert!(meter.take(&bodies[1]).expect("take"));
         assert_eq!(meter.held().len(), 400 - 191, "only the last telegram");
-        assert!(meter.take(&[0x02, 0x13]).is_err(), "a numeric record");
-        assert!(meter.give(3).is_err(), "no room");
+        assert_matches!(meter.take(&[0x02, 0x13]), Err(_), "a numeric record");
+        assert_matches!(meter.give(3), Err(_), "no room");
     }
 }

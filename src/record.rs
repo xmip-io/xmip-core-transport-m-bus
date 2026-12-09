@@ -46,7 +46,8 @@ pub fn pack(payload: &[u8], room: usize) -> Result<Vec<Vec<u8>>> {
             "{room} bytes of room holds no record"
         )));
     }
-    let record = MAX_RECORD.min(room - RECORD_OVERHEAD - 1);
+    // Room for a record's header and the closing marker, checked above.
+    let record = MAX_RECORD.min(room.saturating_sub(RECORD_OVERHEAD + 1));
     let chunks: Vec<&[u8]> = if payload.is_empty() {
         vec![&[]]
     } else {
@@ -55,16 +56,16 @@ pub fn pack(payload: &[u8], room: usize) -> Result<Vec<Vec<u8>>> {
     let mut bodies = Vec::new();
     let mut body = Vec::new();
     for chunk in chunks {
-        if body.len() + RECORD_OVERHEAD + chunk.len() + 1 > room {
+        // The record, then room for the marker that more follow.
+        let needs = chunk.len().saturating_add(RECORD_OVERHEAD + 1);
+        if body.len().saturating_add(needs) > room {
             body.push(MORE_FOLLOW);
             bodies.push(std::mem::take(&mut body));
         }
-        body.push(VARIABLE_LENGTH);
-        body.push(MANUFACTURER_SPECIFIC);
-        body.push(
-            u8::try_from(chunk.len())
-                .map_err(|_| protocol_error("a record longer than its length byte"))?,
-        );
+        let length = u8::try_from(chunk.len()).map_err(|error| {
+            protocol_error(format!("a record longer than its length byte: {error}"))
+        })?;
+        body.extend_from_slice(&[VARIABLE_LENGTH, MANUFACTURER_SPECIFIC, length]);
         body.extend_from_slice(chunk);
     }
     bodies.push(body);
@@ -113,6 +114,7 @@ pub fn unpack(body: &[u8]) -> Result<(Vec<u8>, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn a_stream_packs_into_records_and_unpacks_whole() {
@@ -152,7 +154,7 @@ mod tests {
         assert_eq!(bodies.len(), 3, "two bytes a record, one record a body");
         assert_eq!(bodies[0], [0x0d, 0x7f, 0x02, 1, 2, 0x1f]);
         assert_eq!(bodies[2], [0x0d, 0x7f, 0x01, 5]);
-        assert!(pack(&[], 4).is_err(), "no room for a record");
+        assert_matches!(pack(&[], 4), Err(_), "no room for a record");
         let bodies = pack(&[7; 300], 400).expect("two records one body");
         assert_eq!(bodies.len(), 1);
         assert_eq!(unpack(&bodies[0]).expect("unpack").0, [7; 300]);
@@ -160,18 +162,21 @@ mod tests {
 
     #[test]
     fn records_that_are_no_stream_are_refused() {
-        assert!(
-            unpack(&[0x02, 0x13, 0x01, 0x00]).is_err(),
+        assert_matches!(
+            unpack(&[0x02, 0x13, 0x01, 0x00]),
+            Err(_),
             "a numeric record"
         );
-        assert!(unpack(&[0x0d, 0x7f]).is_err(), "no length");
-        assert!(unpack(&[0x0d, 0x7f, 0x05, 1, 2]).is_err(), "cut short");
-        assert!(
-            unpack(&[0x0d, 0x7f, 0xe4, 1, 2, 3, 4]).is_err(),
+        assert_matches!(unpack(&[0x0d, 0x7f]), Err(_), "no length");
+        assert_matches!(unpack(&[0x0d, 0x7f, 0x05, 1, 2]), Err(_), "cut short");
+        assert_matches!(
+            unpack(&[0x0d, 0x7f, 0xe4, 1, 2, 3, 4]),
+            Err(_),
             "a binary number"
         );
-        assert!(
-            unpack(&[0x1f, 0x0d, 0x7f, 0x00]).is_err(),
+        assert_matches!(
+            unpack(&[0x1f, 0x0d, 0x7f, 0x00]),
+            Err(_),
             "more follow, then more"
         );
         assert_eq!(unpack(&[]).expect("nothing"), (vec![], false));
