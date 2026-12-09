@@ -331,11 +331,11 @@ mod tests {
 
     #[test]
     fn m_bus_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::Given;
-        assert_eq!(MBusTransport::SETTINGS.problems(), [] as [String; 0]);
+        use xcore::settings::{Given, given};
+        MBusTransport::SETTINGS.assert_sound();
         let given = [
             ("meter".to_string(), Given::Integer(7)),
-            ("timeout".to_string(), Given::Text("2s".to_string())),
+            given("timeout", "2s"),
         ];
         let built = MBusTransport::open("/dev/ttyUSB0", Applies::Receive, &given).expect("built");
         assert_eq!(built.line.name(), "/dev/ttyUSB0");
@@ -380,10 +380,10 @@ mod tests {
     /// master's transmit and its receive.
     #[test]
     fn a_configured_timeout_is_what_every_read_of_the_line_waits() {
-        use xcore::settings::Given;
+        use xcore::settings::{Given, given};
         let given = [
             ("meter".to_string(), Given::Integer(7)),
-            ("timeout".to_string(), Given::Text("250ms".to_string())),
+            given("timeout", "250ms"),
         ];
         let built = MBusTransport::open("COM3", Applies::Receive, &given).expect("built");
         // The port the Location names, handed in as a line that never
