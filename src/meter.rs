@@ -34,8 +34,9 @@ impl Identity {
     /// sixty-four, in five bits.
     #[must_use]
     fn manufacturer_code(&self) -> u16 {
+        // Three letters of five bits each fill fifteen of the sixteen.
         self.manufacturer.iter().fold(0u16, |code, letter| {
-            code * 32 + u16::from(letter.saturating_sub(64) & 0x1f)
+            (code << 5) | u16::from(letter.saturating_sub(64) & 0x1f)
         })
     }
 
@@ -44,9 +45,10 @@ impl Identity {
     fn ident_bcd(&self) -> [u8; 4] {
         let mut digits = self.ident % 100_000_000;
         let mut out = [0u8; 4];
+        // Under ten, so the low byte holds it whole.
+        let digit = |of: u32| (of % 10).to_le_bytes()[0];
         for byte in &mut out {
-            let low = u8::try_from(digits % 10).unwrap_or(0);
-            let high = u8::try_from((digits / 10) % 10).unwrap_or(0);
+            let (low, high) = (digit(digits), digit(digits / 10));
             *byte = (high << 4) | low;
             digits /= 100;
         }
@@ -104,6 +106,7 @@ impl Identity {
 }
 
 /// A meter: an identity, a primary address, and the Stream it holds.
+#[derive(Debug)]
 pub struct Meter {
     identity: Identity,
     primary: u8,
@@ -171,13 +174,14 @@ impl Meter {
     /// # Errors
     /// Records that are no Stream.
     pub fn take(&self, body: &[u8]) -> Result<bool> {
-        let (bytes, more) = record::unpack(body)?;
-        let mut arriving = self.arriving.locked();
-        arriving.extend_from_slice(&bytes);
-        if more {
-            return Ok(false);
-        }
-        *self.held.locked() = std::mem::take(&mut arriving);
+        let complete = {
+            let mut arriving = self.arriving.locked();
+            if record::unpack(body, &mut arriving)? {
+                return Ok(false);
+            }
+            std::mem::take(&mut *arriving)
+        };
+        *self.held.locked() = complete;
         Ok(true)
     }
 
@@ -207,6 +211,7 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn identity() -> Identity {
         Identity {
@@ -250,13 +255,7 @@ mod tests {
         assert!(meter.take(&bodies[bodies.len() - 1]).expect("take"));
         assert_eq!(meter.held(), payload);
         let mut back = Vec::new();
-        loop {
-            let (bytes, more) = record::unpack(&meter.give(240).expect("give")).expect("unpack");
-            back.extend_from_slice(&bytes);
-            if !more {
-                break;
-            }
-        }
+        while record::unpack(&meter.give(240).expect("give"), &mut back).expect("unpack") {}
         assert_eq!(back, payload);
         assert_eq!(meter.next_access(), 1);
         assert_eq!(meter.next_access(), 2);
@@ -272,7 +271,7 @@ mod tests {
         meter.reset();
         assert!(meter.take(&bodies[1]).expect("take"));
         assert_eq!(meter.held().len(), 400 - 191, "only the last telegram");
-        assert!(meter.take(&[0x02, 0x13]).is_err(), "a numeric record");
-        assert!(meter.give(3).is_err(), "no room");
+        assert_matches!(meter.take(&[0x02, 0x13]), Err(_), "a numeric record");
+        assert_matches!(meter.give(3), Err(_), "no room");
     }
 }

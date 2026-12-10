@@ -30,6 +30,7 @@ use crate::{ANSWER_ROOM, MBusTransport};
 const METER: u8 = 1;
 
 /// A meter as a device on the bus.
+#[derive(Debug)]
 pub struct OnTheBus(pub Arc<Meter>);
 
 impl OnTheBus {
@@ -50,8 +51,8 @@ impl OnTheBus {
                 if meter.answers_to(*address) && control & 0x0f == REQ_UD2 & 0x0f =>
             {
                 let access = meter.next_access();
-                let mut data = meter.identity().long_header(access).to_vec();
-                data.extend(meter.give(ANSWER_ROOM)?);
+                let header = meter.identity().long_header(access);
+                let data = [&header[..], &meter.give(ANSWER_ROOM)?].concat();
                 Some(Frame::Long {
                     control: RSP_UD,
                     address: meter.primary(),
@@ -130,6 +131,7 @@ impl Loopback for MBusTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::time::Duration;
     use transport::line::Line;
     use transport::payload::edge_payloads;
@@ -156,11 +158,8 @@ mod tests {
             assert_eq!(arrived.bytes, bytes, "{name}");
             assert_eq!(arrived.origin_uri, "mbus://loopback/1", "{name}");
         }
-        assert!(
-            loopback.ceiling().is_none(),
-            "as many telegrams as it takes"
-        );
-        assert!(loopback.refuses(b"\x16\xe5").is_none());
+        assert_matches!(loopback.ceiling(), None, "as many telegrams as it takes");
+        assert_matches!(loopback.refuses(b"\x16\xe5"), None);
     }
 
     #[test]
@@ -229,6 +228,6 @@ mod tests {
         assert_eq!(three.held(), b"to all");
         assert_eq!(five.held(), b"to all");
         bus.break_the_line();
-        assert!(master.initialize(3).is_err(), "a break condition");
+        assert_matches!(master.initialize(3), Err(_), "a break condition");
     }
 }

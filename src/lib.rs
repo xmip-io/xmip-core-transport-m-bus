@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+// Bytes off the wire are a Party's: arithmetic on them is checked, and every
+// index into them is a `get`. A test indexes the bytes it built itself.
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams written to a meter and read back from it, the way wired M-Bus
 //! moves them.
@@ -55,8 +61,6 @@ use std::time::Duration;
 #[cfg(feature = "default")]
 use context::property::M_BUS_PRIMARY_ADDRESS;
 #[cfg(feature = "default")]
-use declaration::BAUD;
-#[cfg(feature = "default")]
 use net::Target;
 #[cfg(feature = "default")]
 use serial::{Framing, SerialTransport};
@@ -100,6 +104,19 @@ pub struct MBusTransport {
     counts: Arc<FrameCounts>,
 }
 
+/// The master by its line's name, the meter it talks to and its wait; the
+/// line, which has no `Debug` of its own, and the frame count bits left out.
+#[cfg(feature = "default")]
+impl std::fmt::Debug for MBusTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MBusTransport")
+            .field("line", &self.line.name())
+            .field("address", &self.address)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(feature = "default")]
 impl MBusTransport {
     /// A master on `line`, talking to the meter at primary `address`,
@@ -141,12 +158,17 @@ impl MBusTransport {
     /// once the meter answered, so the next call to the meter, from any
     /// Location reaching it, carries the other. The meter's bit is held
     /// across the call (`frame_count.rs`).
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "the meter's bit is held across the call, so two Locations' calls to one meter \
+                  alternate it"
+    )]
     fn counted(&self, address: u8, base: u8, frame: impl FnOnce(u8) -> Frame) -> Result<Frame> {
         let meter = self.counts.of(address);
         let mut bit = meter.locked();
         let control = if *bit { base | FCB } else { base };
         let answer = self.exchange(&frame(control))?;
-        *bit = !*bit;
+        bit.toggle();
         Ok(answer)
     }
 
@@ -200,18 +222,19 @@ impl MBusTransport {
                 control,
                 address: self.address,
             };
-            let (chunk, more) = match self.counted(self.address, REQ_UD2, request)? {
+            let more = match self.counted(self.address, REQ_UD2, request)? {
                 Frame::Long {
                     control,
                     ci: CI_VARIABLE_LONG,
                     data,
                     ..
-                } if control & 0x0f == RSP_UD => record::unpack(data.get(12..).unwrap_or(&[]))?,
+                } if control & 0x0f == RSP_UD => {
+                    record::unpack(data.get(12..).unwrap_or(&[]), &mut bytes)?
+                }
                 other => {
                     return Err(protocol_error(format!("{other:?} is not the meter's data")));
                 }
             };
-            bytes.extend_from_slice(&chunk);
             if !more {
                 return Ok(Taken::new(self.origin(self.address), bytes)
                     .observing(M_BUS_PRIMARY_ADDRESS, self.address.to_string()));
@@ -244,9 +267,11 @@ impl Configured for MBusTransport {
     }
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
-        // The declaration holds both integers within their ranges.
-        let baud = u32::try_from(settings.integer("baud")).unwrap_or(BAUD);
-        let meter = u8::try_from(settings.integer("meter")).unwrap_or(0);
+        let baud = u32::try_from(settings.integer("baud"))
+            .map_err(|error| protocol_error(format!("the baud rate is out of range: {error}")))?;
+        let meter = u8::try_from(settings.integer("meter")).map_err(|error| {
+            protocol_error(format!("the meter's primary address is over 255: {error}"))
+        })?;
         // Each read of the port waits what the master hands it: the
         // Location's timeout, which `open` hands the master after this.
         let port = SerialTransport::new(address, baud).framed(Framing::Measured(Frame::measure));
@@ -256,13 +281,8 @@ impl Configured for MBusTransport {
 
 #[cfg(feature = "default")]
 fn acknowledged(answer: &Frame) -> Result<()> {
-    if *answer == Frame::Ack {
-        Ok(())
-    } else {
-        Err(protocol_error(format!(
-            "{answer:?} where an acknowledgement was due"
-        )))
-    }
+    (*answer == Frame::Ack)
+        .ok_or_else(|| protocol_error(format!("{answer:?} where an acknowledgement was due")))
 }
 
 #[cfg(feature = "default")]
@@ -307,9 +327,9 @@ impl Transport for MBusTransport {
         let address = match Target::under(Self::SCHEMES, target)
             .map(|named| (named.authority(), named.path()))
         {
-            Some((_, address)) if !address.is_empty() => address
-                .parse()
-                .map_err(|_| protocol_error(format!("{address} is not a primary address")))?,
+            Some((_, address)) if !address.is_empty() => address.parse().map_err(|error| {
+                protocol_error(format!("{address} is not a primary address: {error}"))
+            })?,
             _ => self.address,
         };
         self.write_stream(address, bytes)
@@ -319,6 +339,7 @@ impl Transport for MBusTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use transport::loopback::LOOPBACK_TIMEOUT;
     use xcore::lock::Locked;
     use xcore::settings::Applies;
@@ -529,11 +550,7 @@ mod tests {
     fn a_serial_port_is_a_line_that_reads_frames_by_their_own_length() {
         let port = port();
         assert_eq!(Line::name(&port), "loopback");
-        assert!(
-            Line::receive(&port, LOOPBACK_TIMEOUT)
-                .expect("quiet")
-                .is_none()
-        );
+        assert_matches!(Line::receive(&port, LOOPBACK_TIMEOUT).expect("quiet"), None);
         let long = Frame::Long {
             control: RSP_UD,
             address: 1,
@@ -554,8 +571,9 @@ mod tests {
             assert_eq!(Frame::decode(&bytes).expect("decode"), frame);
         }
         Line::transmit(&port, &[0x99]).expect("transmit");
-        assert!(
-            Line::receive(&port, LOOPBACK_TIMEOUT).is_err(),
+        assert_matches!(
+            Line::receive(&port, LOOPBACK_TIMEOUT),
+            Err(_),
             "opens no frame"
         );
     }
@@ -564,7 +582,7 @@ mod tests {
     fn a_frame_cut_short_is_an_error_not_silence() {
         let port = port();
         Line::transmit(&port, &[0x10, 0x40]).expect("half a frame");
-        assert!(Line::receive(&port, LOOPBACK_TIMEOUT).is_err(), "cut short");
+        assert_matches!(Line::receive(&port, LOOPBACK_TIMEOUT), Err(_), "cut short");
     }
 
     #[test]
@@ -575,8 +593,9 @@ mod tests {
         assert!(master.claims().is_none());
         assert!(master.directions().receives() && master.directions().sends());
         assert_eq!(master.origin(1), "mbus://loopback/1");
-        assert!(
-            master.send("mbus://loopback/x", b"").is_err(),
+        assert_matches!(
+            master.send("mbus://loopback/x", b""),
+            Err(_),
             "not an address"
         );
         let error = master.send("mbus://loopback/7", b"").expect_err("no meter");
@@ -584,6 +603,6 @@ mod tests {
             error.message.contains("acknowledgement"),
             "a bare line echoes the master: {error}"
         );
-        assert!(master.read_stream().is_err(), "no meter");
+        assert_matches!(master.read_stream(), Err(_), "no meter");
     }
 }

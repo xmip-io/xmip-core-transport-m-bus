@@ -81,17 +81,22 @@ impl Frame {
                 ci,
                 data,
             } => {
-                if data.len() > MAX_USER_DATA {
+                // The length byte counts control, address, control
+                // information and the data.
+                let Some(length) = data
+                    .len()
+                    .checked_add(3)
+                    .and_then(|counted| u8::try_from(counted).ok())
+                else {
                     return Err(protocol_error(format!(
                         "{} bytes of user data is over a long frame's {MAX_USER_DATA}",
                         data.len()
                     )));
-                }
-                let length = u8::try_from(3 + data.len()).unwrap_or(u8::MAX);
+                };
+                let sum = checksum(&[*control, *address, *ci]).wrapping_add(checksum(data));
                 let mut out = vec![LONG, length, length, LONG, *control, *address, *ci];
                 out.extend_from_slice(data);
-                out.push(checksum(&out[4..]));
-                out.push(STOP);
+                out.extend_from_slice(&[sum, STOP]);
                 out
             }
         })
@@ -117,7 +122,10 @@ impl Frame {
                 })
             }
             [LONG, length, again, LONG, body @ .., sum, STOP] => {
-                if length != again || usize::from(*length) != body.len() || body.len() < 3 {
+                let [control, address, ci, data @ ..] = body else {
+                    return Err(protocol_error("a long frame whose length does not match"));
+                };
+                if length != again || usize::from(*length) != body.len() {
                     return Err(protocol_error("a long frame whose length does not match"));
                 }
                 if checksum(body) != *sum {
@@ -126,55 +134,41 @@ impl Frame {
                     ));
                 }
                 Ok(Self::Long {
-                    control: body[0],
-                    address: body[1],
-                    ci: body[2],
-                    data: body[3..].to_vec(),
+                    control: *control,
+                    address: *address,
+                    ci: *ci,
+                    data: data.to_vec(),
                 })
             }
             _ => Err(protocol_error("bytes that are no M-Bus frame")),
         }
     }
 
-    /// How many bytes follow the first: none after an acknowledgement,
-    /// four after a short frame's start, and after a long frame's start
-    /// three more of header before the length is known.
-    ///
-    /// # Errors
-    /// A first byte that opens no frame.
-    fn after_start(first: u8) -> Result<usize> {
-        match first {
-            ACK => Ok(0),
-            SHORT => Ok(4),
-            LONG => Ok(3),
-            other => Err(protocol_error(format!("{other:#04x} opens no M-Bus frame"))),
-        }
-    }
-
-    /// How many bytes follow a long frame's four-byte header: the length,
-    /// then the checksum and the stop.
+    /// How long a long frame is whose length byte says `length`: its
+    /// four-byte header, what the length counts, then the checksum and the
+    /// stop.
     #[must_use]
-    const fn after_long_header(length: u8) -> usize {
-        length as usize + 2
+    fn long(length: u8) -> usize {
+        // A byte's worth and six: far from the top of a `usize`.
+        usize::from(length).saturating_add(4 + 2)
     }
 
-    /// How long the frame opening `read` is, once its first bytes say:
-    /// the rule a serial line reads M-Bus by, since M-Bus delimits nothing
-    /// (the serial technology's `Framing::Measured`).
+    /// How long the frame opening `read` is, once its first bytes say: one
+    /// byte for an acknowledgement, five for a short frame, and a long
+    /// frame's length once its second byte is read. The rule a serial line
+    /// reads M-Bus by, since M-Bus delimits nothing (the serial technology's
+    /// `Framing::Measured`).
     ///
     /// # Errors
     /// A first byte that opens no M-Bus frame.
     pub fn measure(read: &[u8]) -> Result<Option<usize>> {
-        let Some(first) = read.first() else {
-            return Ok(None);
-        };
-        let after = Self::after_start(*first)?;
-        if *first != LONG {
-            return Ok(Some(1 + after));
+        match read {
+            [] | [LONG] => Ok(None),
+            [ACK, ..] => Ok(Some(1)),
+            [SHORT, ..] => Ok(Some(5)),
+            [LONG, length, ..] => Ok(Some(Self::long(*length))),
+            [other, ..] => Err(protocol_error(format!("{other:#04x} opens no M-Bus frame"))),
         }
-        Ok(read
-            .get(1)
-            .map(|length| 4 + Self::after_long_header(*length)))
     }
 }
 
@@ -187,6 +181,7 @@ pub fn checksum(bytes: &[u8]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn every_frame_encodes_and_decodes_back() {
@@ -237,38 +232,48 @@ mod tests {
 
     #[test]
     fn a_frame_that_does_not_add_up_is_refused() {
-        assert!(
-            Frame::decode(&[0x10, 0x40, 0x05, 0x46, 0x16]).is_err(),
+        assert_matches!(
+            Frame::decode(&[0x10, 0x40, 0x05, 0x46, 0x16]),
+            Err(_),
             "checksum"
         );
-        assert!(
-            Frame::decode(&[0x10, 0x40, 0x05, 0x45, 0x17]).is_err(),
+        assert_matches!(
+            Frame::decode(&[0x10, 0x40, 0x05, 0x45, 0x17]),
+            Err(_),
             "stop"
         );
-        assert!(Frame::decode(&[0x68, 0x04, 0x03, 0x68, 8, 1, 0x72, 0x7b, 0x16]).is_err());
-        assert!(Frame::decode(&[0x68, 0x03, 0x03, 0x68, 8, 1, 0x72, 0x7c, 0x16]).is_err());
-        assert!(
-            Frame::decode(&[0x68, 0x02, 0x02, 0x68, 8, 1, 0x09, 0x16]).is_err(),
+        assert_matches!(
+            Frame::decode(&[0x68, 0x04, 0x03, 0x68, 8, 1, 0x72, 0x7b, 0x16]),
+            Err(_)
+        );
+        assert_matches!(
+            Frame::decode(&[0x68, 0x03, 0x03, 0x68, 8, 1, 0x72, 0x7c, 0x16]),
+            Err(_)
+        );
+        assert_matches!(
+            Frame::decode(&[0x68, 0x02, 0x02, 0x68, 8, 1, 0x09, 0x16]),
+            Err(_),
             "short"
         );
-        assert!(Frame::decode(&[0x99]).is_err(), "no such start");
-        assert!(Frame::decode(&[]).is_err(), "nothing");
+        assert_matches!(Frame::decode(&[0x99]), Err(_), "no such start");
+        assert_matches!(Frame::decode(&[]), Err(_), "nothing");
         let over = Frame::Long {
             control: SND_UD,
             address: 1,
             ci: 0x51,
             data: vec![0; 253],
         };
-        assert!(over.encode().is_err(), "over a long frame");
+        assert_matches!(over.encode(), Err(_), "over a long frame");
     }
 
     #[test]
     fn the_start_byte_says_how_much_follows() {
-        assert_eq!(Frame::after_start(ACK).expect("ack"), 0);
-        assert_eq!(Frame::after_start(SHORT).expect("short"), 4);
-        assert_eq!(Frame::after_start(LONG).expect("long"), 3);
-        assert!(Frame::after_start(0x00).is_err());
-        assert_eq!(Frame::after_long_header(7), 9);
+        assert_eq!(Frame::measure(&[ACK]).expect("ack"), Some(1));
+        assert_eq!(Frame::measure(&[SHORT]).expect("short"), Some(5));
+        assert_eq!(Frame::measure(&[LONG]).expect("long"), None);
+        assert_eq!(Frame::measure(&[LONG, 7]).expect("long"), Some(13));
+        assert_eq!(Frame::measure(&[]).expect("nothing"), None);
+        assert_matches!(Frame::measure(&[0x00]), Err(_));
         assert_eq!(checksum(&[0xff, 0x02]), 0x01, "modulo 256");
     }
 }

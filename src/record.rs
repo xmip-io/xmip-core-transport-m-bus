@@ -46,36 +46,60 @@ pub fn pack(payload: &[u8], room: usize) -> Result<Vec<Vec<u8>>> {
             "{room} bytes of room holds no record"
         )));
     }
-    let record = MAX_RECORD.min(room - RECORD_OVERHEAD - 1);
+    // Room for a record's header and the closing marker, checked above.
+    let record = MAX_RECORD.min(room.saturating_sub(RECORD_OVERHEAD + 1));
     let chunks: Vec<&[u8]> = if payload.is_empty() {
         vec![&[]]
     } else {
         payload.chunks(record).collect()
     };
-    let mut bodies = Vec::new();
-    let mut body = Vec::new();
+    // A body holds at most `room` bytes, and never more than every record
+    // and the marker.
+    let most = room.min(
+        chunks
+            .len()
+            .saturating_mul(RECORD_OVERHEAD)
+            .saturating_add(payload.len())
+            .saturating_add(1),
+    );
+    let mut bodies = Vec::with_capacity(chunks.len());
+    let mut body = Vec::with_capacity(most);
     for chunk in chunks {
-        if body.len() + RECORD_OVERHEAD + chunk.len() + 1 > room {
+        // The record, then room for the marker that more follow.
+        let needs = chunk.len().saturating_add(RECORD_OVERHEAD + 1);
+        if body.len().saturating_add(needs) > room {
             body.push(MORE_FOLLOW);
-            bodies.push(std::mem::take(&mut body));
+            bodies.push(std::mem::replace(&mut body, Vec::with_capacity(most)));
         }
-        body.push(VARIABLE_LENGTH);
-        body.push(MANUFACTURER_SPECIFIC);
-        body.push(u8::try_from(chunk.len()).unwrap_or(u8::MAX));
+        let length = u8::try_from(chunk.len()).map_err(|error| {
+            protocol_error(format!("a record longer than its length byte: {error}"))
+        })?;
+        body.extend_from_slice(&[VARIABLE_LENGTH, MANUFACTURER_SPECIFIC, length]);
         body.extend_from_slice(chunk);
     }
     bodies.push(body);
     Ok(bodies)
 }
 
-/// The bytes the records of one telegram body carry, and whether more
-/// follow in the next.
+/// The bytes the records of one telegram body carry, appended to `bytes`,
+/// and whether more follow in the next. On an error `bytes` is as it was.
 ///
 /// # Errors
 /// A record that is not variable length, a length byte that does not mean
 /// bytes, a record cut short, or a "more follow" that is not last.
-pub fn unpack(body: &[u8]) -> Result<(Vec<u8>, bool)> {
-    let mut bytes = Vec::new();
+pub fn unpack(body: &[u8], bytes: &mut Vec<u8>) -> Result<bool> {
+    let kept = bytes.len();
+    let unpacked = unpacked(body, bytes);
+    if unpacked.is_err() {
+        bytes.truncate(kept);
+    }
+    unpacked
+}
+
+/// [`unpack`], leaving what it appended on an error.
+fn unpacked(body: &[u8], bytes: &mut Vec<u8>) -> Result<bool> {
+    // The records' bytes are fewer than the body's.
+    bytes.reserve(body.len());
     let mut rest = body;
     while let Some((&dif, after)) = rest.split_first() {
         if dif == MORE_FOLLOW {
@@ -84,7 +108,7 @@ pub fn unpack(body: &[u8]) -> Result<(Vec<u8>, bool)> {
                     "records after the one that says more follow",
                 ));
             }
-            return Ok((bytes, true));
+            return Ok(true);
         }
         if dif != VARIABLE_LENGTH {
             return Err(protocol_error(format!(
@@ -104,12 +128,19 @@ pub fn unpack(body: &[u8]) -> Result<(Vec<u8>, bool)> {
         bytes.extend_from_slice(chunk);
         rest = remaining;
     }
-    Ok((bytes, false))
+    Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
+
+    /// What `body` unpacks to on its own.
+    fn alone(body: &[u8]) -> Result<(Vec<u8>, bool)> {
+        let mut bytes = Vec::new();
+        unpack(body, &mut bytes).map(|more| (bytes, more))
+    }
 
     #[test]
     fn a_stream_packs_into_records_and_unpacks_whole() {
@@ -131,8 +162,7 @@ mod tests {
         assert!(bodies.iter().all(|body| body.len() <= 252));
         let mut back = Vec::new();
         for (at, body) in bodies.iter().enumerate() {
-            let (bytes, more) = unpack(body).expect("unpack");
-            back.extend_from_slice(&bytes);
+            let more = unpack(body, &mut back).expect("unpack");
             assert_eq!(more, at < 2, "body {at}");
         }
         assert_eq!(back, payload);
@@ -141,36 +171,35 @@ mod tests {
     #[test]
     fn an_empty_stream_is_one_empty_record_and_small_room_shrinks_the_record() {
         assert_eq!(pack(&[], 252).expect("pack"), vec![vec![0x0d, 0x7f, 0x00]]);
-        assert_eq!(
-            unpack(&[0x0d, 0x7f, 0x00]).expect("unpack"),
-            (vec![], false)
-        );
+        assert_eq!(alone(&[0x0d, 0x7f, 0x00]).expect("unpack"), (vec![], false));
         let bodies = pack(&[1, 2, 3, 4, 5], 6).expect("tight");
         assert_eq!(bodies.len(), 3, "two bytes a record, one record a body");
         assert_eq!(bodies[0], [0x0d, 0x7f, 0x02, 1, 2, 0x1f]);
         assert_eq!(bodies[2], [0x0d, 0x7f, 0x01, 5]);
-        assert!(pack(&[], 4).is_err(), "no room for a record");
+        assert_matches!(pack(&[], 4), Err(_), "no room for a record");
         let bodies = pack(&[7; 300], 400).expect("two records one body");
         assert_eq!(bodies.len(), 1);
-        assert_eq!(unpack(&bodies[0]).expect("unpack").0, [7; 300]);
+        assert_eq!(alone(&bodies[0]).expect("unpack").0, [7; 300]);
     }
 
     #[test]
     fn records_that_are_no_stream_are_refused() {
-        assert!(
-            unpack(&[0x02, 0x13, 0x01, 0x00]).is_err(),
-            "a numeric record"
-        );
-        assert!(unpack(&[0x0d, 0x7f]).is_err(), "no length");
-        assert!(unpack(&[0x0d, 0x7f, 0x05, 1, 2]).is_err(), "cut short");
-        assert!(
-            unpack(&[0x0d, 0x7f, 0xe4, 1, 2, 3, 4]).is_err(),
+        assert_matches!(alone(&[0x02, 0x13, 0x01, 0x00]), Err(_), "a numeric record");
+        assert_matches!(alone(&[0x0d, 0x7f]), Err(_), "no length");
+        assert_matches!(alone(&[0x0d, 0x7f, 0x05, 1, 2]), Err(_), "cut short");
+        assert_matches!(
+            alone(&[0x0d, 0x7f, 0xe4, 1, 2, 3, 4]),
+            Err(_),
             "a binary number"
         );
-        assert!(
-            unpack(&[0x1f, 0x0d, 0x7f, 0x00]).is_err(),
+        assert_matches!(
+            alone(&[0x1f, 0x0d, 0x7f, 0x00]),
+            Err(_),
             "more follow, then more"
         );
-        assert_eq!(unpack(&[]).expect("nothing"), (vec![], false));
+        assert_eq!(alone(&[]).expect("nothing"), (vec![], false));
+        let mut bytes = vec![9];
+        assert_matches!(unpack(&[0x0d, 0x7f, 0x01, 1, 0x02], &mut bytes), Err(_));
+        assert_eq!(bytes, [9], "as it was before the record refused");
     }
 }
